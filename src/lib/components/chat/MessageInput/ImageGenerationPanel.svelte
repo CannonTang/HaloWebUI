@@ -333,12 +333,13 @@
 		builtinModelMeta = null;
 		builtinLoading = true;
 		try {
-			const runtimeModels = await getImageGenerationModels(localStorage.token, {
-				context: 'runtime'
-			}).catch(() => []);
 			const preferredId = currentModelIdentity;
 			const currentModelRef = getModelRef(currentModel as any);
 			const currentModelCleanId = getModelCleanId(currentModel as any);
+			const runtimeModels = await getImageGenerationModels(localStorage.token, {
+				context: 'runtime',
+				modelIdHint: preferredId || imageModelHint || currentModelCleanId
+			}).catch(() => []);
 			const identityLookupModels = currentModelRef
 				? (runtimeModels ?? []).filter((model) =>
 						modelMatchesCurrentImageSource(model, currentModelRef)

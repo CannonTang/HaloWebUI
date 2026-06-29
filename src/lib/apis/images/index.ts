@@ -246,6 +246,7 @@ export const getImageGenerationModels = async (
 		context?: 'settings' | 'runtime' | string;
 		credentialSource?: 'auto' | 'personal' | 'shared' | string;
 		connectionIndex?: number | null;
+		modelIdHint?: string;
 		search?: string;
 	} = {}
 ): Promise<ImageGenerationModel[]> => {
@@ -260,6 +261,9 @@ export const getImageGenerationModels = async (
 	}
 	if (Number.isInteger(params.connectionIndex)) {
 		query.set('connection_index', `${params.connectionIndex}`);
+	}
+	if (params.modelIdHint?.trim()) {
+		query.set('model_id_hint', params.modelIdHint.trim());
 	}
 	if (params.search?.trim()) {
 		query.set('search', params.search.trim());

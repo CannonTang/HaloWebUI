@@ -25,6 +25,7 @@ from open_webui.env import (
     SRC_LOG_LEVELS,
 )
 from open_webui.models.files import Files
+from open_webui.models.models import Models
 from open_webui.routers import gemini as gemini_router
 from open_webui.routers import grok as grok_router
 from open_webui.routers import openai as openai_router
@@ -55,7 +56,7 @@ from open_webui.utils.model_identity import (
     parse_selection_id,
     unique_strings,
 )
-from open_webui.utils.user_connections import get_user_connections
+from open_webui.utils.user_connections import get_user_connections, maybe_migrate_user_connections
 from open_webui.utils.images.comfyui import (
     ComfyUIGenerateImageForm,
     ComfyUIWorkflow,
@@ -105,6 +106,54 @@ OPENAI_IMAGE_DEFAULT_RESPONSE_FORMAT_PREFIXES = (
     "gpt-image-1",
     "gpt-image-2",
 )
+
+
+def _apply_connection_owner_for_image_model_hint(
+    request: Request, user, model_hint: Optional[str]
+) -> None:
+    normalized_hint = str(model_hint or "").strip()
+    if not normalized_hint:
+        return
+
+    request_models = getattr(request.state, "MODELS", None) or getattr(
+        request.app.state, "MODELS", {}
+    )
+    if not isinstance(request_models, dict):
+        return
+
+    matched_model = None
+    for model in request_models.values():
+        if not isinstance(model, dict):
+            continue
+
+        model_meta = model.get("info", {}).get("meta", {}) if isinstance(model.get("info"), dict) else {}
+        candidate_values = {
+            str(model.get("id") or "").strip(),
+            str(model.get("selection_id") or "").strip(),
+            str(model_meta.get("base_selection_id") or "").strip(),
+            str(model_meta.get("base_model_id") or "").strip(),
+        }
+        candidate_values.discard("")
+        if normalized_hint in candidate_values:
+            matched_model = model
+            break
+
+    if not isinstance(matched_model, dict):
+        return
+
+    try:
+        model_info = Models.get_model_by_id(matched_model.get("id"))
+        if not model_info or not model_info.user_id or model_info.user_id == user.id:
+            return
+
+        from open_webui.models.users import Users
+
+        owner = Users.get_user_by_id(model_info.user_id)
+        if owner:
+            owner = maybe_migrate_user_connections(request, owner)
+            request.state.connection_user = owner
+    except Exception:
+        return
 OPENAI_DEDICATED_IMAGE_MODEL_RE = re.compile(
     "|".join(
         (
@@ -3966,6 +4015,7 @@ async def get_models(
     credential_source: Optional[str] = None,
     connection_index: Optional[int] = None,
     search: Optional[str] = None,
+    model_id_hint: Optional[str] = None,
     user=Depends(get_verified_user),
 ):
     if not _can_use_image_generation(request, user):
@@ -3973,6 +4023,8 @@ async def get_models(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=ERROR_MESSAGES.ACCESS_PROHIBITED,
         )
+
+    _apply_connection_owner_for_image_model_hint(request, user, model_id_hint)
 
     try:
         models = await _discover_image_models(

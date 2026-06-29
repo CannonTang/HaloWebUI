@@ -4256,7 +4256,7 @@
 			const model = getModelById(modelId);
 
 			const messages = createMessagesList(history, history.currentId);
-			const parentMessage = messages.length !== 0 ? messages.at(-1) : null;
+			const parentMessage = resolveNextUserParentMessage(messages);
 
 			const userMessageId = uuidv4();
 			const responseMessageId = uuidv4();
@@ -4437,6 +4437,22 @@
 
 	const isResponseStopped = (message: any) => message?.stopped === true || message?.stoppedByUser === true;
 
+	const isEmptyErroredAssistantMessage = (message: any) => {
+		if (message?.role !== 'assistant') {
+			return false;
+		}
+
+		if (!message?.error) {
+			return false;
+		}
+
+		if (`${message?.content ?? ''}`.trim()) {
+			return false;
+		}
+
+		return !messageHasVisibleFiles(message?.files);
+	};
+
 	const isUnresolvedEmptyAssistantMessage = (message: any) => {
 		if (message?.role !== 'assistant' || isResponseStopped(message)) {
 			return false;
@@ -4471,6 +4487,84 @@
 			reasons: ['api_upstream_error', 'proxy_error'],
 			suggestion: 'retry_or_switch'
 		};
+	};
+
+	const isVisionCapableModel = (model: any) => model?.info?.meta?.capabilities?.vision ?? true;
+
+	const normalizeRequestMessageParts = (content: any) => {
+		if (Array.isArray(content)) {
+			return content.filter((item) => item && typeof item === 'object');
+		}
+
+		const text = `${content ?? ''}`.trim();
+		return text
+			? [
+					{
+						type: 'text',
+						text
+					}
+				]
+			: [];
+	};
+
+	const mergeRequestMessageContent = (existingContent: any, incomingContent: any) => {
+		const existingParts = normalizeRequestMessageParts(existingContent);
+		const incomingParts = normalizeRequestMessageParts(incomingContent);
+
+		if (existingParts.length === 0) {
+			return incomingContent;
+		}
+		if (incomingParts.length === 0) {
+			return existingContent;
+		}
+
+		const usesStructuredParts = [...existingParts, ...incomingParts].some(
+			(part) => `${part?.type ?? ''}` !== 'text'
+		);
+		if (usesStructuredParts || Array.isArray(existingContent) || Array.isArray(incomingContent)) {
+			return [...existingParts, ...incomingParts];
+		}
+
+		const existingText = `${existingContent ?? ''}`.trim();
+		const incomingText = `${incomingContent ?? ''}`.trim();
+		return [existingText, incomingText].filter(Boolean).join('\n\n');
+	};
+
+	const compactRequestMessages = (messages: Array<any>) => {
+		const compacted: Array<any> = [];
+
+		for (const message of messages) {
+			if (!message) {
+				continue;
+			}
+
+			const lastMessage = compacted.at(-1);
+			if (lastMessage?.role === message.role) {
+				lastMessage.content = mergeRequestMessageContent(lastMessage.content, message.content);
+				continue;
+			}
+
+			compacted.push(structuredClone(message));
+		}
+
+		return compacted.filter((message) => {
+			if (message?.role === 'user') {
+				return true;
+			}
+			if (Array.isArray(message?.content)) {
+				return message.content.length > 0;
+			}
+			return message?.content?.trim();
+		});
+	};
+
+	const resolveNextUserParentMessage = (messages: Array<any>) => {
+		const parentMessage = messages.length !== 0 ? messages.at(-1) : null;
+		if (!isEmptyErroredAssistantMessage(parentMessage)) {
+			return parentMessage;
+		}
+
+		return parentMessage?.parentId ? getHistoryMessage(parentMessage.parentId) : null;
 	};
 
 	const markResponseMessagesStopped = async (targetMessageId: string | null = null) => {
@@ -4732,11 +4826,6 @@
 			return;
 		}
 
-		if (messages.length != 0 && messages.at(-1).error && !messages.at(-1).content) {
-			// Error in response
-			toast.error($i18n.t(`Oops! There was an error in the previous response.`));
-			return;
-		}
 		if (
 			validFiles.length > 0 &&
 			validFiles.filter((file) => file.status === 'uploading').length > 0
@@ -4808,9 +4897,11 @@
 
 		// Create user message
 		let userMessageId = uuidv4();
+		const parentMessage = resolveNextUserParentMessage(messages);
+
 		let userMessage = {
 			id: userMessageId,
-			parentId: messages.length !== 0 ? messages.at(-1).id : null,
+			parentId: parentMessage ? parentMessage.id : null,
 			childrenIds: [],
 			role: 'user',
 			content: userPrompt,
@@ -4824,8 +4915,8 @@
 		history.currentId = userMessageId;
 
 		// Append messageId to childrenIds of parent message
-		if (messages.length !== 0) {
-			history.messages[messages.at(-1).id].childrenIds.push(userMessageId);
+		if (parentMessage) {
+			history.messages[parentMessage.id].childrenIds.push(userMessageId);
 		}
 
 		// focus on chat input
@@ -5181,6 +5272,7 @@
 			model?.info?.params?.stream_response ??
 			$settings?.params?.stream_response ??
 			true;
+		const modelSupportsVision = isVisionCapableModel(model);
 
 		const effectiveSystemPrompt = getEffectiveChatSystemPrompt();
 		const userContext = responseMessage?.userContext ?? null;
@@ -5271,9 +5363,14 @@
 					textContent = `${textContent}\n\n${_pendingInstruction}`;
 				}
 
-				const imageFiles = message.files?.filter((file) => file.type === 'image') ?? [];
+				const imageFiles =
+					modelSupportsVision
+						? message.files?.filter((file) => file.type === 'image') ?? []
+						: [];
 				const includeImagesInContent =
-					imageFiles.length > 0 && (message.role === 'user' || imageGenerationActive);
+					imageFiles.length > 0 &&
+					modelSupportsVision &&
+					(message.role === 'user' || imageGenerationActive);
 
 				return {
 					role: message.role,
@@ -5310,6 +5407,8 @@
 				}
 				return message?.content?.trim();
 			});
+
+		messages = compactRequestMessages(messages);
 
 		const res = await generateOpenAIChatCompletion(
 			localStorage.token,
